@@ -48,7 +48,7 @@ class TestOdooConnectionManagerPooled:
         scope = "res.partner:RW"
 
         mock_models = Mock()
-        manager.pool.set(url, username, scope, 123, "testdb", mock_models)
+        manager.pool.set(url, "testdb", username, "password", scope, 123, mock_models)
 
         # Get connection should return cached
         uid, db, models = manager.get_connection(url, "testdb", username, "password", scope)
@@ -86,6 +86,53 @@ class TestOdooConnectionManagerPooled:
         assert uid == 42
         assert db == "testdb"
         assert models == mock_models
+
+
+@pytest.mark.unit
+class TestOdooConnectionManagerIsolation:
+    """Test callers never receive a connection made for other credentials"""
+
+    URL = "https://example.odoo.com"
+    PASSWORDS = {"production": "pwd", "staging": "pwd"}
+    UIDS = {"production": 1, "staging": 2}
+
+    @pytest.fixture
+    def common(self):
+        """Mock Odoo's login endpoint for one server with two databases"""
+
+        def authenticate(db, username, password, context):
+            return self.UIDS[db] if password == self.PASSWORDS[db] else False
+
+        common = Mock()
+        common.authenticate.side_effect = authenticate
+        with patch(
+            "src.connection.manager.xmlrpc_client.ServerProxy", return_value=common
+        ):
+            yield common
+
+    @pytest.fixture
+    def manager(self):
+        """Create a manager with an empty pool"""
+        return OdooConnectionManager(ConnectionPool())
+
+    def test_same_login_on_two_databases(self, common, manager):
+        """Test same user, password and scope on two databases stay separate"""
+        for _ in range(2):
+            for db in ("production", "staging"):
+                uid, used_db, _models = manager.get_connection(
+                    self.URL, db, "user1", "pwd", "*:RWD"
+                )
+                assert (uid, used_db) == (self.UIDS[db], db)
+
+        # One login per database, the second round came from the pool
+        assert common.authenticate.call_count == 2
+
+    def test_wrong_password_is_rejected_after_successful_login(self, common, manager):
+        """Test cached connection is not handed to a caller with a wrong password"""
+        manager.get_connection(self.URL, "production", "user1", "pwd", "*:R")
+
+        with pytest.raises(OdooConnectionError):
+            manager.get_connection(self.URL, "production", "user1", "bad", "*:R")
 
 
 @pytest.mark.unit
@@ -156,7 +203,7 @@ class TestOdooConnectionManagerAuthentication:
         manager.get_connection(url, "testdb", username, "pwd", scope)
 
         # Verify it's now in the pool
-        cached = manager.pool.get(url, username, scope)
+        cached = manager.pool.get(url, "testdb", username, "pwd", scope)
         assert cached is not None
         assert cached["uid"] == 77
 
@@ -281,13 +328,13 @@ class TestOdooConnectionManagerInvalidation:
 
         # Create and cache a connection
         manager.get_connection(url, "testdb", username, "pwd", scope)
-        assert manager.pool.get(url, username, scope) is not None
+        assert manager.pool.get(url, "testdb", username, "pwd", scope) is not None
 
         # Invalidate it
-        manager.invalidate_connection(url, username, scope)
+        manager.invalidate_connection(url, "testdb", username, scope)
 
         # Should no longer be in pool
-        assert manager.pool.get(url, username, scope) is None
+        assert manager.pool.get(url, "testdb", username, "pwd", scope) is None
 
 
 @pytest.mark.unit
@@ -342,6 +389,8 @@ class TestOdooConnectionManagerStats:
 
         # Manually add a connection to pool
         mock_models = Mock()
-        manager.pool.set("https://a.odoo.com", "user1", "scope1", 1, "db", mock_models)
+        manager.pool.set(
+            "https://a.odoo.com", "db", "user1", "pwd", "scope1", 1, mock_models
+        )
 
         assert manager.get_pool_size() == 1
