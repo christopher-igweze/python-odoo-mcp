@@ -1,10 +1,11 @@
 """Unit tests for configuration module"""
 
+import logging
 import os
 import pytest
 from cryptography.fernet import Fernet
 
-from src.config import Config
+from src.config import Config, _init_encryption_key, get_key_fingerprint
 
 
 @pytest.mark.unit
@@ -31,6 +32,29 @@ class TestConfigEncryptionKey:
 
         # Fernet keys are 44 bytes when base64 encoded
         assert len(config.ENCRYPTION_KEY) == 44
+
+    def test_fingerprint_identifies_key_without_revealing_it(self):
+        """Test fingerprint is stable, differs per key and contains no key part"""
+        key, other = Fernet.generate_key(), Fernet.generate_key()
+        fingerprint = get_key_fingerprint(key)
+
+        assert fingerprint == get_key_fingerprint(key)
+        assert fingerprint != get_key_fingerprint(other)
+        assert key.decode()[:8] not in fingerprint
+        assert key.decode()[-8:] not in fingerprint
+
+    @pytest.mark.parametrize("persistent", [True, False])
+    def test_startup_logs_no_part_of_the_key(self, monkeypatch, caplog, persistent):
+        """Test loading or generating a key logs its fingerprint only"""
+        env_value = Fernet.generate_key().decode() if persistent else ""
+        monkeypatch.setenv("ENCRYPTION_KEY", env_value)
+
+        with caplog.at_level(logging.INFO):
+            key = _init_encryption_key()
+
+        assert get_key_fingerprint(key) in caplog.text
+        assert key.decode()[:8] not in caplog.text
+        assert key.decode()[-8:] not in caplog.text
 
 
 @pytest.mark.unit
