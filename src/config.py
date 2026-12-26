@@ -1,5 +1,6 @@
 """Configuration management for MCP Server"""
 
+import hashlib
 import logging
 import os
 from typing import Optional
@@ -9,11 +10,10 @@ from cryptography.fernet import Fernet
 logger = logging.getLogger(__name__)
 
 
-def _get_key_fingerprint(key: bytes) -> str:
-    """Get a short fingerprint of the encryption key for logging"""
-    # Show first 8 and last 8 characters of the base64 key
-    key_str = key.decode() if isinstance(key, bytes) else key
-    return f"{key_str[:8]}...{key_str[-8:]}"
+def get_key_fingerprint(key: bytes) -> str:
+    """Get a short one-way fingerprint of the encryption key for logging"""
+    # Same key = same fingerprint, but no part of the key can be read from it
+    return hashlib.sha256(key).hexdigest()[:12]
 
 
 def _init_encryption_key() -> bytes:
@@ -32,7 +32,7 @@ def _init_encryption_key() -> bytes:
             # Validate by attempting to create a Fernet instance
             Fernet(key)
             logger.info(
-                f"✓ Using persistent ENCRYPTION_KEY from environment (fingerprint: {_get_key_fingerprint(key)})"
+                f"✓ Using persistent ENCRYPTION_KEY from environment (fingerprint: {get_key_fingerprint(key)})"
             )
             return key
         except Exception as e:
@@ -43,7 +43,7 @@ def _init_encryption_key() -> bytes:
         # Generate a new key if not provided
         new_key = Fernet.generate_key()
         logger.warning(
-            f"⚠️  NO ENCRYPTION_KEY set in environment. Generated temporary key (fingerprint: {_get_key_fingerprint(new_key)}). "
+            f"⚠️  NO ENCRYPTION_KEY set in environment. Generated temporary key (fingerprint: {get_key_fingerprint(new_key)}). "
             f"This will cause API keys to become invalid on restart. Set ENCRYPTION_KEY env var for production!"
         )
         return new_key

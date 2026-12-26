@@ -61,7 +61,7 @@ class OdooConnectionManager:
         """
 
         # Check pool first
-        cached = self.pool.get(odoo_url, username, scope)
+        cached = self.pool.get(odoo_url, odoo_db, username, password, scope)
         if cached:
             logger.debug(f"Using pooled connection for {username}")
             return cached["uid"], cached["db"], cached["models_proxy"]
@@ -85,7 +85,7 @@ class OdooConnectionManager:
             models = xmlrpc_client.ServerProxy(f"{odoo_url}/xmlrpc/2/object")
 
             # Store in pool
-            self.pool.set(odoo_url, username, scope, uid, odoo_db, models)
+            self.pool.set(odoo_url, odoo_db, username, password, scope, uid, models)
 
             logger.debug(f"Successfully authenticated {username} (UID: {uid})")
 
@@ -98,7 +98,9 @@ class OdooConnectionManager:
         except Exception as e:
             raise OdooConnectionError(f"Failed to connect to Odoo: {str(e)}")
 
-    def invalidate_connection(self, odoo_url: str, username: str, scope: str) -> None:
+    def invalidate_connection(
+        self, odoo_url: str, odoo_db: str, username: str, scope: str
+    ) -> None:
         """
         Manually invalidate a cached connection.
 
@@ -106,10 +108,11 @@ class OdooConnectionManager:
 
         Args:
             odoo_url: Odoo instance URL
+            odoo_db: Odoo database name
             username: Username
             scope: Scope string
         """
-        self.pool.invalidate(odoo_url, username, scope)
+        self.pool.invalidate(odoo_url, odoo_db, username, scope)
         logger.debug(f"Invalidated cached connection for {username}")
 
     def get_pool_stats(self) -> Dict[str, Any]:

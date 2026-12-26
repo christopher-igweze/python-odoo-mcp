@@ -1,7 +1,10 @@
 """Connection pooling with scope-aware caching"""
 
 import hashlib
+import hmac
+import json
 import logging
+import secrets
 import threading
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
@@ -14,8 +17,13 @@ class ConnectionPool:
     """
     Thread-safe connection pool with scope-aware caching.
 
-    Pool key is created from: url + username + scope_hash
-    This ensures connections for different scopes are kept separate.
+    Pool key is created from: url + database + username + scope
+    This ensures connections for different databases and scopes are kept
+    separate.
+
+    A cached connection is only returned to a caller who presents the password
+    it was authenticated with. The password itself is never stored: the pool
+    keeps a digest keyed with a random secret that lives only in this process.
     """
 
     def __init__(self, ttl_minutes: int = 60):
@@ -28,43 +36,53 @@ class ConnectionPool:
         self.connections: Dict[str, Dict[str, Any]] = {}
         self.max_age = timedelta(minutes=ttl_minutes)
         self.lock = threading.RLock()
+        self._digest_secret = secrets.token_bytes(32)
         logger.debug(f"ConnectionPool initialized with TTL: {ttl_minutes} minutes")
 
-    def _create_key(self, odoo_url: str, username: str, scope: str) -> str:
+    def _create_key(self, odoo_url: str, db: str, username: str, scope: str) -> str:
         """
-        Create unique cache key including scope hash.
+        Create unique cache key for a database, user and scope.
 
-        Different scopes for same user = different pool entries
-        This ensures users with different permissions don't accidentally
-        share connection objects.
+        Different databases or scopes for same user = different pool entries
+        This ensures requests for one database never run on another, and users
+        with different permissions don't accidentally share connection objects.
 
         Args:
             odoo_url: Odoo instance URL
+            db: Database name
             username: Username
             scope: Scope string (e.g., "res.partner:RWD,sale.order:RW")
 
         Returns:
-            SHA256 hash of combined credentials
+            SHA256 hash of the combined values (password not included)
         """
-        scope_hash = hashlib.sha256(scope.encode()).hexdigest()
-        combined = f"{odoo_url}:{username}:{scope_hash}"
-        key = hashlib.sha256(combined.encode()).hexdigest()
-        return key
+        # JSON keeps the boundaries between values, so no two sets can collide
+        combined = json.dumps([odoo_url, db, username, scope])
+        return hashlib.sha256(combined.encode()).hexdigest()
 
-    def get(self, odoo_url: str, username: str, scope: str) -> Optional[Dict[str, Any]]:
+    def _digest_password(self, password: str) -> bytes:
+        """Get a keyed one-way digest of a password for comparison"""
+        return hmac.new(self._digest_secret, password.encode(), hashlib.sha256).digest()
+
+    def get(
+        self, odoo_url: str, db: str, username: str, password: str, scope: str
+    ) -> Optional[Dict[str, Any]]:
         """
         Get cached connection if valid.
 
         Args:
             odoo_url: Odoo instance URL
+            db: Database name
             username: Username
+            password: Password, must match the one the connection was made with
             scope: Scope string
 
         Returns:
-            Cached connection dict or None if not found/expired
+            Cached connection dict or None if not found, expired or stored
+            with a different password
         """
         with self.lock:
-            key = self._create_key(odoo_url, username, scope)
+            key = self._create_key(odoo_url, db, username, scope)
 
             if key not in self.connections:
                 return None
@@ -77,6 +95,13 @@ class ConnectionPool:
                 del self.connections[key]
                 return None
 
+            # Keep the entry: a wrong password must not evict a valid connection
+            if not hmac.compare_digest(
+                cached["password_digest"], self._digest_password(password)
+            ):
+                logger.debug(f"Password differs from cached one for {username}")
+                return None
+
             logger.debug(
                 f"Reusing cached connection for {username} (expires in {(cached['expires_at'] - datetime.now()).seconds}s)"
             )
@@ -85,10 +110,11 @@ class ConnectionPool:
     def set(
         self,
         odoo_url: str,
+        db: str,
         username: str,
+        password: str,
         scope: str,
         uid: int,
-        db: str,
         models_proxy: xmlrpc_client.ServerProxy,
     ) -> None:
         """
@@ -96,18 +122,20 @@ class ConnectionPool:
 
         Args:
             odoo_url: Odoo instance URL
+            db: Database name
             username: Username
+            password: Password that was authenticated (only a digest is kept)
             scope: Scope string
             uid: User ID from authentication
-            db: Database name
             models_proxy: XML-RPC ServerProxy for object endpoint
         """
         with self.lock:
-            key = self._create_key(odoo_url, username, scope)
+            key = self._create_key(odoo_url, db, username, scope)
 
             self.connections[key] = {
                 "uid": uid,
                 "db": db,
+                "password_digest": self._digest_password(password),
                 "models_proxy": models_proxy,
                 "scope": scope,
                 "created_at": datetime.now(),
@@ -118,17 +146,18 @@ class ConnectionPool:
                 f"Stored connection in pool for {username} (TTL: {self.max_age.total_seconds()}s)"
             )
 
-    def invalidate(self, odoo_url: str, username: str, scope: str) -> None:
+    def invalidate(self, odoo_url: str, db: str, username: str, scope: str) -> None:
         """
         Manually remove connection from pool (e.g., on logout).
 
         Args:
             odoo_url: Odoo instance URL
+            db: Database name
             username: Username
             scope: Scope string
         """
         with self.lock:
-            key = self._create_key(odoo_url, username, scope)
+            key = self._create_key(odoo_url, db, username, scope)
 
             if key in self.connections:
                 del self.connections[key]

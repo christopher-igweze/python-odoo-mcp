@@ -47,8 +47,8 @@ class TestConnectionPoolKeyGeneration:
         username = "user123"
         scope = "res.partner:RW"
 
-        key1 = pool._create_key(url, username, scope)
-        key2 = pool._create_key(url, username, scope)
+        key1 = pool._create_key(url, "testdb", username, scope)
+        key2 = pool._create_key(url, "testdb", username, scope)
 
         assert key1 == key2
 
@@ -58,8 +58,8 @@ class TestConnectionPoolKeyGeneration:
         url = "https://example.odoo.com"
         username = "user123"
 
-        key1 = pool._create_key(url, username, "res.partner:R")
-        key2 = pool._create_key(url, username, "res.partner:RW")
+        key1 = pool._create_key(url, "testdb", username, "res.partner:R")
+        key2 = pool._create_key(url, "testdb", username, "res.partner:RW")
 
         assert key1 != key2
 
@@ -69,8 +69,8 @@ class TestConnectionPoolKeyGeneration:
         url = "https://example.odoo.com"
         scope = "res.partner:RW"
 
-        key1 = pool._create_key(url, "user1", scope)
-        key2 = pool._create_key(url, "user2", scope)
+        key1 = pool._create_key(url, "testdb", "user1", scope)
+        key2 = pool._create_key(url, "testdb", "user2", scope)
 
         assert key1 != key2
 
@@ -80,15 +80,37 @@ class TestConnectionPoolKeyGeneration:
         username = "user123"
         scope = "res.partner:RW"
 
-        key1 = pool._create_key("https://instance1.odoo.com", username, scope)
-        key2 = pool._create_key("https://instance2.odoo.com", username, scope)
+        key1 = pool._create_key("https://instance1.odoo.com", "testdb", username, scope)
+        key2 = pool._create_key("https://instance2.odoo.com", "testdb", username, scope)
+
+        assert key1 != key2
+
+    def test_key_creation_includes_database(self):
+        """Test database differences produce different keys"""
+        pool = ConnectionPool()
+        url = "https://example.odoo.com"
+        username = "user123"
+        scope = "res.partner:RW"
+
+        key1 = pool._create_key(url, "production", username, scope)
+        key2 = pool._create_key(url, "staging", username, scope)
+
+        assert key1 != key2
+
+    def test_key_creation_keeps_value_boundaries(self):
+        """Test values containing separators cannot produce the same key"""
+        pool = ConnectionPool()
+        url = "https://example.odoo.com"
+
+        key1 = pool._create_key(url, "db:a", "user", "*:R")
+        key2 = pool._create_key(url, "db", "a:user", "*:R")
 
         assert key1 != key2
 
     def test_key_is_sha256_hash(self):
         """Test key format is valid SHA256 hash"""
         pool = ConnectionPool()
-        key = pool._create_key("https://example.odoo.com", "user", "scope")
+        key = pool._create_key("https://example.odoo.com", "testdb", "user", "scope")
         # SHA256 hex produces 64 character string
         assert len(key) == 64
         assert all(c in "0123456789abcdef" for c in key)
@@ -112,10 +134,11 @@ class TestConnectionPoolStorage:
         """Test connection is stored in pool"""
         pool.set(
             odoo_url="https://example.odoo.com",
+            db="testdb",
             username="user1",
+            password="pwd",
             scope="res.partner:RW",
             uid=42,
-            db="testdb",
             models_proxy=mock_models_proxy,
         )
 
@@ -127,8 +150,8 @@ class TestConnectionPoolStorage:
         username = "user1"
         scope = "res.partner:RW"
 
-        pool.set(url, username, scope, 42, "testdb", mock_models_proxy)
-        cached = pool.get(url, username, scope)
+        pool.set(url, "testdb", username, "pwd", scope, 42, mock_models_proxy)
+        cached = pool.get(url, "testdb", username, "pwd", scope)
 
         assert cached is not None
         assert cached["uid"] == 42
@@ -140,7 +163,9 @@ class TestConnectionPoolStorage:
         """Test get returns None when connection not cached"""
         result = pool.get(
             odoo_url="https://example.odoo.com",
+            db="testdb",
             username="nonexistent",
+            password="pwd",
             scope="res.partner:R",
         )
         assert result is None
@@ -151,16 +176,80 @@ class TestConnectionPoolStorage:
         username = "user1"
 
         # Store with different scopes
-        pool.set(url, username, "res.partner:R", 1, "db", mock_models_proxy)
-        pool.set(url, username, "res.partner:RW", 2, "db", mock_models_proxy)
+        pool.set(url, "db", username, "pwd", "res.partner:R", 1, mock_models_proxy)
+        pool.set(url, "db", username, "pwd", "res.partner:RW", 2, mock_models_proxy)
 
         # Retrieve both
-        cached_r = pool.get(url, username, "res.partner:R")
-        cached_rw = pool.get(url, username, "res.partner:RW")
+        cached_r = pool.get(url, "db", username, "pwd", "res.partner:R")
+        cached_rw = pool.get(url, "db", username, "pwd", "res.partner:RW")
 
         assert cached_r["uid"] == 1
         assert cached_rw["uid"] == 2
         assert pool.size() == 2
+
+
+@pytest.mark.unit
+class TestConnectionPoolIsolation:
+    """Test cached connections stay with the database and password they belong to"""
+
+    URL = "https://example.odoo.com"
+    USER = "user1"
+    SCOPE = "res.partner:RW"
+
+    @pytest.fixture
+    def pool(self):
+        """Create a pool holding one connection to the production database"""
+        pool = ConnectionPool()
+        pool.set(self.URL, "production", self.USER, "pwd", self.SCOPE, 1, Mock())
+        return pool
+
+    def test_get_does_not_cross_databases(self, pool):
+        """Test same user and scope on another database is a cache miss"""
+        assert pool.get(self.URL, "staging", self.USER, "pwd", self.SCOPE) is None
+
+    def test_databases_are_cached_side_by_side(self, pool):
+        """Test each database returns its own connection"""
+        pool.set(self.URL, "staging", self.USER, "pwd", self.SCOPE, 2, Mock())
+
+        production = pool.get(self.URL, "production", self.USER, "pwd", self.SCOPE)
+        staging = pool.get(self.URL, "staging", self.USER, "pwd", self.SCOPE)
+
+        assert (production["db"], production["uid"]) == ("production", 1)
+        assert (staging["db"], staging["uid"]) == ("staging", 2)
+
+    def test_wrong_password_is_a_cache_miss(self, pool):
+        """Test wrong password gets nothing and leaves the valid entry in place"""
+        assert pool.get(self.URL, "production", self.USER, "bad", self.SCOPE) is None
+        assert pool.get(self.URL, "production", self.USER, "pwd", self.SCOPE)
+
+    def test_new_password_replaces_old_one(self, pool):
+        """Test old password stops matching once a new one is stored"""
+        pool.set(self.URL, "production", self.USER, "new", self.SCOPE, 1, Mock())
+
+        assert pool.get(self.URL, "production", self.USER, "new", self.SCOPE)
+        assert pool.get(self.URL, "production", self.USER, "pwd", self.SCOPE) is None
+        assert pool.size() == 1
+
+    def test_password_is_not_stored(self):
+        """Test pool holds neither the password nor a plain hash of it"""
+        password = "correct horse battery staple"
+        pool = ConnectionPool()
+        pool.set(self.URL, "db", self.USER, password, self.SCOPE, 1, Mock())
+
+        contents = repr(pool.connections)
+        plain_hash = hashlib.sha256(password.encode())
+        assert password not in contents
+        assert plain_hash.hexdigest() not in contents
+        assert repr(plain_hash.digest()) not in contents
+
+    def test_invalidate_only_affects_given_database(self, pool):
+        """Test invalidating one database keeps the other cached"""
+        pool.set(self.URL, "staging", self.USER, "pwd", self.SCOPE, 2, Mock())
+
+        pool.invalidate(self.URL, "staging", self.USER, self.SCOPE)
+
+        assert pool.get(self.URL, "staging", self.USER, "pwd", self.SCOPE) is None
+        assert pool.get(self.URL, "production", self.USER, "pwd", self.SCOPE)
 
 
 @pytest.mark.unit
@@ -183,14 +272,14 @@ class TestConnectionPoolExpiration:
         username = "user1"
         scope = "res.partner:RW"
 
-        pool.set(url, username, scope, 42, "testdb", mock_models_proxy)
+        pool.set(url, "testdb", username, "pwd", scope, 42, mock_models_proxy)
 
         # Manually expire the connection
-        key = pool._create_key(url, username, scope)
+        key = pool._create_key(url, "testdb", username, scope)
         pool.connections[key]["expires_at"] = datetime.now() - timedelta(seconds=1)
 
         # Should return None because expired
-        result = pool.get(url, username, scope)
+        result = pool.get(url, "testdb", username, "pwd", scope)
         assert result is None
 
     def test_expired_connection_removed_from_pool(self, pool, mock_models_proxy):
@@ -199,15 +288,15 @@ class TestConnectionPoolExpiration:
         username = "user1"
         scope = "res.partner:RW"
 
-        pool.set(url, username, scope, 42, "testdb", mock_models_proxy)
+        pool.set(url, "testdb", username, "pwd", scope, 42, mock_models_proxy)
         assert pool.size() == 1
 
         # Manually expire the connection
-        key = pool._create_key(url, username, scope)
+        key = pool._create_key(url, "testdb", username, scope)
         pool.connections[key]["expires_at"] = datetime.now() - timedelta(seconds=1)
 
         # Try to get it (should fail and remove it)
-        pool.get(url, username, scope)
+        pool.get(url, "testdb", username, "pwd", scope)
 
         # Pool should be empty now
         assert pool.size() == 0
@@ -223,10 +312,10 @@ class TestConnectionPoolExpiration:
         scope = "res.partner:RW"
 
         before = datetime.now()
-        pool.set(url, username, scope, 42, "testdb", mock_models_proxy)
+        pool.set(url, "testdb", username, "pwd", scope, 42, mock_models_proxy)
         after = datetime.now()
 
-        key = pool._create_key(url, username, scope)
+        key = pool._create_key(url, "testdb", username, scope)
         expires_at = pool.connections[key]["expires_at"]
 
         # Should expire approximately 1 minute from now
@@ -257,19 +346,20 @@ class TestConnectionPoolInvalidation:
         username = "user1"
         scope = "res.partner:RW"
 
-        pool.set(url, username, scope, 42, "testdb", mock_models_proxy)
+        pool.set(url, "testdb", username, "pwd", scope, 42, mock_models_proxy)
         assert pool.size() == 1
 
-        pool.invalidate(url, username, scope)
+        pool.invalidate(url, "testdb", username, scope)
 
         assert pool.size() == 0
-        assert pool.get(url, username, scope) is None
+        assert pool.get(url, "testdb", username, "pwd", scope) is None
 
     def test_invalidate_with_nonexistent_connection_succeeds(self, pool):
         """Test invalidate silently succeeds for non-existent connections"""
         # Should not raise an error
         pool.invalidate(
             "https://example.odoo.com",
+            "testdb",
             "nonexistent",
             "res.partner:R",
         )
@@ -282,13 +372,13 @@ class TestConnectionPoolInvalidation:
         user1_scope = "res.partner:R"
         user2_scope = "res.partner:RW"
 
-        pool.set(url, "user1", user1_scope, 1, "db", mock_models_proxy)
-        pool.set(url, "user2", user2_scope, 2, "db", mock_models_proxy)
+        pool.set(url, "db", "user1", "pwd", user1_scope, 1, mock_models_proxy)
+        pool.set(url, "db", "user2", "pwd", user2_scope, 2, mock_models_proxy)
 
-        pool.invalidate(url, "user1", user1_scope)
+        pool.invalidate(url, "db", "user1", user1_scope)
 
         assert pool.size() == 1
-        assert pool.get(url, "user2", user2_scope) is not None
+        assert pool.get(url, "db", "user2", "pwd", user2_scope) is not None
 
 
 @pytest.mark.unit
@@ -307,16 +397,24 @@ class TestConnectionPoolStatistics:
 
     def test_stats_returns_correct_total_connections(self, pool, mock_models_proxy):
         """Test stats returns total connections"""
-        pool.set("https://a.odoo.com", "user1", "scope1", 1, "db", mock_models_proxy)
-        pool.set("https://b.odoo.com", "user2", "scope2", 2, "db", mock_models_proxy)
+        pool.set(
+            "https://a.odoo.com", "db", "user1", "pwd", "scope1", 1, mock_models_proxy
+        )
+        pool.set(
+            "https://b.odoo.com", "db", "user2", "pwd", "scope2", 2, mock_models_proxy
+        )
 
         stats = pool.stats()
         assert stats["total_connections"] == 2
 
     def test_stats_counts_expired_connections(self, pool, mock_models_proxy):
         """Test stats counts expired vs active connections"""
-        pool.set("https://a.odoo.com", "user1", "scope1", 1, "db", mock_models_proxy)
-        pool.set("https://b.odoo.com", "user2", "scope2", 2, "db", mock_models_proxy)
+        pool.set(
+            "https://a.odoo.com", "db", "user1", "pwd", "scope1", 1, mock_models_proxy
+        )
+        pool.set(
+            "https://b.odoo.com", "db", "user2", "pwd", "scope2", 2, mock_models_proxy
+        )
 
         # Expire one connection
         all_keys = list(pool.connections.keys())
@@ -338,8 +436,12 @@ class TestConnectionPoolStatistics:
         """Test size method returns number of connections"""
         assert pool.size() == 0
 
-        pool.set("https://a.odoo.com", "user1", "scope1", 1, "db", mock_models_proxy)
+        pool.set(
+            "https://a.odoo.com", "db", "user1", "pwd", "scope1", 1, mock_models_proxy
+        )
         assert pool.size() == 1
 
-        pool.set("https://b.odoo.com", "user2", "scope2", 2, "db", mock_models_proxy)
+        pool.set(
+            "https://b.odoo.com", "db", "user2", "pwd", "scope2", 2, mock_models_proxy
+        )
         assert pool.size() == 2

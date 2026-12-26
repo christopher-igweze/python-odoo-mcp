@@ -1,11 +1,13 @@
 """Unit tests for encryption module"""
 
 import json
+import logging
 
 import pytest
 from cryptography.fernet import Fernet
 
 from src.auth_manager import Credentials, EncryptionManager
+from src.config import config
 
 
 @pytest.mark.unit
@@ -152,3 +154,17 @@ class TestEncryptionManager:
         """Test that get_credential_info raises error for invalid key"""
         with pytest.raises(ValueError):
             encryption_manager.get_credential_info("invalid_key")
+
+    @pytest.mark.parametrize("sent", ["my-odoo-password", "0123456789abcdef" * 3])
+    def test_failed_decryption_logs_no_secrets(self, encryption_manager, caplog, sent):
+        """Test neither the encryption key nor the value sent reaches the logs"""
+        key = config.ENCRYPTION_KEY.decode()
+
+        with caplog.at_level(logging.DEBUG):
+            EncryptionManager()
+            with pytest.raises(ValueError):
+                encryption_manager.decrypt_credentials(sent)
+
+        assert "Invalid API key" in caplog.text
+        for secret in (key[:8], key[-8:], sent[:8], sent[-8:]):
+            assert secret not in caplog.text
